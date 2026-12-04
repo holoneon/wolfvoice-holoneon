@@ -2,6 +2,10 @@
 
 **By Shadow Wolf and Lone Wolf, Wolf Territories Grid and IntelligentWolf Ltd.**
 
+modified for holoneon grid, remove TLS as we signal over wireguard 
+you should not use this mod unless your signaling port is secure.
+
+
 Spatial WebRTC voice for [OpenSimulator](http://opensimulator.org) — one service that
 Firestorm and browser-based viewers both reach through the region's own capabilities,
 so users of different viewers hear each other, positionally.

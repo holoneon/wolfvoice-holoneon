@@ -2,10 +2,6 @@
 
 **By Shadow Wolf and Lone Wolf, Wolf Territories Grid and IntelligentWolf Ltd.**
 
-modified for holoneon grid, remove TLS as we signal over wireguard 
-you should not use this mod unless your signaling port is secure.
-
-
 Spatial WebRTC voice for [OpenSimulator](http://opensimulator.org) — one service that
 Firestorm and browser-based viewers both reach through the region's own capabilities,
 so users of different viewers hear each other, positionally.
@@ -101,6 +97,29 @@ The installer detects your platform, downloads and checksums the matching releas
 binary, creates an unprivileged service user, obtains a TLS certificate with certbot
 (including renewal hooks), creates the relay and credential keys in `/etc/wolfvoice/`
 on a fresh install, and installs a hardened systemd unit.
+
+### Optional HTTP signaling over WireGuard
+
+For a deployment where every region reaches WolfVoice through WireGuard, build
+this checkout with `cargo build --release --locked` and use the resulting
+`target/release/wolfvoice` binary in your service. Set these environment
+variables in the service:
+
+```ini
+WOLFVOICE_BIND=10.99.0.64:9443
+WOLFVOICE_RPC_HTTP=1
+```
+
+Set `WebRtcVoiceServerURI = http://10.99.0.64:9443` on the region hosts.
+HTTP mode requires an explicit private IPv4 or loopback bind and a relay key.
+Restrict TCP 9443 to the region hosts on the WireGuard interface. Keep
+`WOLFVOICE_PUBLIC_IP` set to the public media address. Firestorm continues
+to use DTLS and SRTP for UDP voice.
+
+The regular installer provisions HTTPS certificates. For a certificate-free
+installation, run the locally built binary under systemd with its normal
+service account, environment and key files. If you also enable the Discord
+bridge, it still requires its TLS certificate and private key.
 
 ### 2. Build the region module into OpenSim
 

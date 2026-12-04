@@ -52,10 +52,7 @@ use parking_lot::RwLock;
 use room::{RoomKey, Session};
 use session::{Endpoint, PortPool};
 
-/// Where the JSON-RPC listener binds. TLS only, deliberately: the SDP carries this
-/// server's DTLS fingerprint, so an attacker able to rewrite signalling in flight
-/// could substitute their own and become the media endpoint. Restrict this port to
-/// your region hosts at the firewall as well — it has no authentication of its own.
+/// Default HTTPS address for the JSON-RPC listener.
 const RPC_BIND: &str = "0.0.0.0:9443";
 
 /// Public address our ICE host candidates must advertise.
@@ -1141,12 +1138,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     tokio::spawn(mixer_loop(app.clone()));
 
-    let tls = Arc::new(load_tls()?);
-    let acceptor = tokio_rustls::TlsAcceptor::from(tls);
-    // [2026-10-09] Overridable, so a second (test) instance can run beside the live one:
-    // WOLFVOICE_BIND, WOLFVOICE_MEDIA_LO / WOLFVOICE_MEDIA_HI. Defaults are unchanged.
-    let addr: SocketAddr = std::env::var("WOLFVOICE_BIND").unwrap_or_else(|_| RPC_BIND.to_string()).parse()?;
-    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let addr: SocketAddr = std::env::var("WOLFVOICE_BIND")
+        .unwrap_or_else(|_| RPC_BIND.to_string())
+        .parse()?;
+    let plain_http = std::env::var("WOLFVOICE_RPC_HTTP").as_deref() == Ok("1");
+    if plain_http {
+        if !matches!(addr.ip(), std::net::IpAddr::V4(ip) if ip.is_private() || ip.is_loopback()) {
+            return Err("WOLFVOICE_RPC_HTTP=1 requires an explicit private IPv4 or loopback WOLFVOICE_BIND".into());
+        }
+        if app.rpc_key.is_none() {
+            return Err("WOLFVOICE_RPC_HTTP=1 requires a relay key".into());
+        }
+    }
 
     // [DISCORD VOICE 2026-10-22] The Discord voice bridge's own port (src/bridge.rs), only with its key installed.
     let bridge_key = std::env::var(bridge::BRIDGE_KEY_ENV)
@@ -1154,10 +1157,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .or_else(|| std::fs::read_to_string(bridge::BRIDGE_KEY_FILE).ok())
         .map(|k| k.trim().to_string())
         .filter(|k| !k.is_empty());
+    let bridge_enabled = bridge_key.as_ref().is_some_and(|key| key.len() >= bridge::MIN_KEY_LEN);
+    let acceptor = if !plain_http || bridge_enabled {
+        Some(tokio_rustls::TlsAcceptor::from(Arc::new(load_tls()?)))
+    } else {
+        None
+    };
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+
     match bridge_key {
         Some(k) if k.len() >= bridge::MIN_KEY_LEN => {
             let baddr: SocketAddr = std::env::var(bridge::BRIDGE_BIND_ENV).unwrap_or_else(|_| bridge::BRIDGE_BIND.to_string()).parse()?;
-            tokio::spawn(bridge::serve(app.clone(), acceptor.clone(), baddr, Arc::new(k)));
+            tokio::spawn(bridge::serve(app.clone(), acceptor.clone().expect("bridge requires TLS"), baddr, Arc::new(k)));
         }
         Some(_) => log::error!("{} is shorter than {} characters: Discord voice bridge NOT started", bridge::BRIDGE_KEY_FILE, bridge::MIN_KEY_LEN),
         None => log::info!("no Discord voice bridge key ({}): bridge port not opened", bridge::BRIDGE_KEY_FILE),
@@ -1165,8 +1176,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let connections = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
 
+    let protocol = if plain_http { "HTTP" } else { "HTTPS" };
     log::info!(
-        "wolfvoice listening on {addr} (TLS), media {media_lo}-{media_hi}/udp on {public_ip}"
+        "wolfvoice listening on {addr} ({protocol}), media {media_lo}-{media_hi}/udp on {public_ip}"
     );
 
     loop {
@@ -1188,20 +1200,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // Handshake and request together within CONNECTION_TIMEOUT: a client that trickles
             // bytes cannot hold a connection open for ever.
             let work = async {
-                let tls_stream = match acceptor.accept(stream).await {
-                    Ok(s) => s,
-                    Err(e) => {
-                        log::debug!("tls handshake from {peer}: {e}");
-                        return;
-                    }
-                };
                 let svc = service_fn(move |req| handle(app.clone(), req));
-                if let Err(e) = hyper::server::conn::Http::new()
-                    .http1_only(true)
-                    .http1_keep_alive(false)
-                    .serve_connection(tls_stream, svc)
-                    .await
-                {
+                let mut http = hyper::server::conn::Http::new();
+                http.http1_only(true).http1_keep_alive(false);
+                let result = if plain_http {
+                    http.serve_connection(stream, svc).await
+                } else {
+                    let acceptor = acceptor.expect("HTTPS requires TLS");
+                    let tls_stream = match acceptor.accept(stream).await {
+                        Ok(stream) => stream,
+                        Err(e) => {
+                            log::debug!("tls handshake from {peer}: {e}");
+                            return;
+                        }
+                    };
+                    http.serve_connection(tls_stream, svc).await
+                };
+                if let Err(e) = result {
                     log::debug!("connection from {peer}: {e}");
                 }
             };
